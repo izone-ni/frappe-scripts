@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  iZone Enterprise  ::  bashcore-frappe.sh  ::  v16.0.15
+#  iZone Enterprise  ::  bashcore-frappe.sh  ::  v16.0.16
 #  https://github.com/izone-ni/frappe-scripts
 #  Despliegue automatizado + hardening de Frappe 15 y 16 / ERPNext
 #  Base: Ubuntu 24.04 LTS   Refs: CIS Ubuntu 24.04 v1.0.0, CIS NGINX v3.0.0
@@ -17,6 +17,22 @@
 #  El script detecta el entorno y se adapta. En un CT hay operaciones que el
 #  kernel del host NO delega al contenedor; se detallan en 'AJUSTES EN EL
 #  NODO PROXMOX' al final de esta cabecera.
+#
+#  CAMBIOS v16.0.16 (HTTPS también por la IP del servidor):
+#   CAUSA: con HTTPS, https://<IP> daba 'Not Found: <IP> does not exist'.
+#   HTTPS activa dns_multitenant, y en ese modo Nginx le pasa a Frappe el
+#   host pedido: Frappe buscaba un sitio llamado como la IP. El diagnóstico
+#   decía OK porque sólo probaba por el nombre del sitio.
+#
+#   [I1] Al activar HTTPS, las IP del servidor se declaran como dominios del
+#        sitio con su mismo certificado ('domains' en site_config.json, lo
+#        mismo que 'bench setup add-domain'): bench genera un map de Nginx
+#        IP → sitio. Al volver a HTTP se quitan. Una IP que ya es de otro
+#        sitio del bench no se toca. Por IP el navegador avisa siempre: el
+#        certificado es para el nombre.
+#   [I2] El diagnóstico y la comprobación de '--https' prueban también
+#        https://<IP>/. Un servidor con HTTPS de la v16.0.15 se arregla
+#        volviendo a aplicar su HTTPS con '--https'.
 #
 #  CAMBIOS v16.0.15 (HTTPS: Let's Encrypt o autofirmado):
 #   CAUSA: el sitio sólo se servía por HTTP. Para cifrarlo había que hacerlo
@@ -542,7 +558,7 @@ TIMEZONE="America/Managua"   # valor por defecto; la pregunta 7/11 lo cambia
 # la línea de inicio del log. Antes había tres valores distintos conviviendo
 # (v2.x en la cabecera, v1.0.0 en el banner) y era imposible saber, mirando
 # una captura de pantalla, qué versión había corrido de verdad.
-VERSION_SCRIPT="v16.0.15"
+VERSION_SCRIPT="v16.0.16"
 # ---------------------------------------------------------------------------
 #  MATRIZ DE COMPATIBILIDAD (verificada contra los repositorios de Frappe)
 #    campos: rama | python | node | mariadb | apps | SO compatibles
@@ -1877,6 +1893,19 @@ diagnostico() {
         else
           say "    ${RED}[FALLA]${NC} http:// devolvió ${codigo} en vez de 301\n"; fallos=$((fallos+1))
         fi
+        # [I2] Por la IP: probar sólo el nombre daba OK con la IP rota.
+        local ip
+        while read -r ip; do
+          [[ -n "$ip" ]] || continue
+          codigo="$(https_codigo_ip "$ip")"
+          if [[ "$codigo" =~ ^(200|302|303)$ ]]; then
+            say "    ${GREEN}[ OK ]${NC} HTTPS ${codigo} en https://${ip}/\n"
+          else
+            say "    ${RED}[FALLA]${NC} HTTPS ${codigo} en https://${ip}/: la IP no lleva al sitio.\n"
+            say "           Arreglo: bash $0 --https y vuelve a aplicar el mismo HTTPS.\n"
+            fallos=$((fallos+1))
+          fi
+        done < <(https_ips_servidor)
         https_cert_info "$HTTPS_CRT"
         if (( ! HTTPS_EXISTE )); then
           say "    ${RED}[FALLA]${NC} falta el certificado ${HTTPS_CRT}\n"; fallos=$((fallos+1))
@@ -2790,6 +2819,77 @@ os.replace(tmp, ruta)
 PYHJSON
 }
 
+# [I1] Declara las IP como dominios del sitio con el certificado dado, igual
+# que 'bench setup add-domain'. Antes quita las IP que apuntaban al
+# certificado anterior: así cambiar de certificado las actualiza, y volver a
+# HTTP (sin certificado) las retira. Escribe sólo si algo cambia, con el
+# mismo reemplazo atómico que _https_json_editar. Imprime 'ip X' por cada
+# IP declarada y 'ajena X' por cada una que ya es de otro sitio del bench.
+_https_dominios_ip() {   # site_config.json · cert anterior · cert · clave · ip...
+  python3 - "$@" <<'PYHIPS'
+import glob, ipaddress, json, os, sys
+
+ruta, crt_ant, crt, key = sys.argv[1:5]
+ips = sys.argv[5:]
+
+def nombre(d):
+    return d.get("domain", "") if isinstance(d, dict) else str(d)
+
+def es_ip(texto):
+    try:
+        ipaddress.ip_address(texto)
+        return True
+    except ValueError:
+        return False
+
+def de_este_sitio(d):
+    return (isinstance(d, dict) and crt_ant and es_ip(nombre(d))
+            and d.get("ssl_certificate") == crt_ant)
+
+with open(ruta, encoding="utf-8") as f:
+    cfg = json.load(f)
+antes = cfg.get("domains") or []
+
+# La misma IP en dos sitios duplica la clave del 'map' de Nginx y
+# 'nginx -t' falla: la que ya es de otro sitio se respeta.
+ajenas = set()
+sitios = os.path.dirname(os.path.dirname(os.path.realpath(ruta)))
+for otro in glob.glob(os.path.join(sitios, "*", "site_config.json")):
+    if os.path.realpath(otro) == os.path.realpath(ruta):
+        continue
+    try:
+        with open(otro, encoding="utf-8") as f:
+            ajenas.update(nombre(d) for d in json.load(f).get("domains") or [])
+    except Exception:
+        pass
+
+nuevas = [ip for ip in ips if ip not in ajenas] if crt else []
+despues = [d for d in antes if nombre(d) not in nuevas and not de_este_sitio(d)]
+despues += [{"domain": ip, "ssl_certificate": crt, "ssl_certificate_key": key}
+            for ip in nuevas]
+for ip in nuevas:
+    print("ip", ip)
+for ip in (ips if crt else []):
+    if ip in ajenas:
+        print("ajena", ip)
+
+if despues == antes:
+    sys.exit(0)
+if despues:
+    cfg["domains"] = despues
+else:
+    cfg.pop("domains", None)
+st = os.stat(ruta)
+tmp = ruta + ".tmp-bashcore"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=1, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, st.st_mode & 0o7777)
+os.chown(tmp, st.st_uid, st.st_gid)
+os.replace(tmp, ruta)
+PYHIPS
+}
+
 # Rutas del certificado que declara el sitio. Vacías = el sitio va por HTTP.
 https_rutas() {   # bench · sitio
   local cfg="$1/sites/$2/site_config.json"
@@ -2831,6 +2931,22 @@ https_codigo_https() {   # sitio
   local c
   c="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$1:443:127.0.0.1" "https://$1/" 2>/dev/null || true)"
   c="${c:0:3}"; printf '%s' "${c:-000}"
+}
+# [I2] Igual que entrar desde un navegador por https://<IP>/. Sin la IP
+# declarada, Frappe responde 404 'does not exist'.
+https_codigo_ip() {   # ip
+  local c
+  c="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 -H "Host: $1" https://127.0.0.1/ 2>/dev/null || true)"
+  c="${c:0:3}"; printf '%s' "${c:-000}"
+}
+
+# [I1] IPv4 del servidor, una por línea. Se omiten los puentes de
+# contenedores (docker, incus, libvirt...): nadie entra al sitio por ellos.
+https_ips_servidor() {
+  ip -4 -o addr show scope global 2>/dev/null \
+    | awk '$2 !~ /^(docker|br-|veth|virbr|lxcbr|lxdbr|incusbr|cni|flannel)/ {
+             sub(/\/.*/, "", $4); print $4 }' \
+    | sort -u
 }
 
 # Let's Encrypt sólo emite para nombres públicos. Se descarta antes lo que
@@ -2973,6 +3089,25 @@ _https_socketio_directo() {   # bench
   return 0
 }
 
+# [I1] Declara (o, sin certificado, retira) las IP del servidor. Un fallo
+# aquí no detiene HTTPS: el sitio sigue entrando por su nombre.
+_https_ips_aplicar() {   # site_config.json · cert anterior · [cert · clave]
+  local salida tipo ip
+  local -a ips
+  mapfile -t ips < <(https_ips_servidor)
+  if ! salida="$(_https_dominios_ip "$1" "$2" "${3:-}" "${4:-}" "${ips[@]}")"; then
+    _h_wrn "No se pudo declarar la IP del servidor: se entra por el nombre del sitio."
+    return 0
+  fi
+  while read -r tipo ip; do
+    case "$tipo" in
+      ip)    _h_act "También se entra por https://${ip}/ (IP del servidor)." ;;
+      ajena) _h_inf "La IP ${ip} ya es de otro sitio de este bench: no se toca." ;;
+    esac
+  done <<< "$salida"
+  return 0
+}
+
 # Aplica un modo al sitio: letsencrypt, autofirmado o http (quitar HTTPS).
 # Devuelve 0 si quedó aplicado. Si algo falla, el sitio queda como estaba.
 https_activar() (   # modo · bench · sitio · usuario · [correo] · [forzar]
@@ -2983,6 +3118,7 @@ https_activar() (   # modo · bench · sitio · usuario · [correo] · [forzar]
   local ccfg="$2/sites/common_site_config.json"
   local marca_dns="${HTTPS_DIR}/$3/.dns_multitenant-por-bashcore"
   local crt="" key="" hn dns cod_s cod_h marca_nueva=0 quitar_marca=0
+  local crt_ant ip
   echo "### bashcore https: modo ${modo} para ${st} · $(date -Is) ###"
 
   if [[ ! -f "$cfg" ]]; then
@@ -3041,6 +3177,7 @@ https_activar() (   # modo · bench · sitio · usuario · [correo] · [forzar]
   # 3. site_config.json. host_name hace que Frappe genere enlaces https en
   # correos y PDF. Uno personalizado (otro dominio) no se toca.
   hn="$(_https_json_get "$cfg" host_name)"
+  crt_ant="$(_https_json_get "$cfg" ssl_certificate)"   # [I1]
   if [[ -n "$crt" ]]; then
     if ! { _https_json_editar "$cfg" set ssl_certificate "$crt" \
            && _https_json_editar "$cfg" set ssl_certificate_key "$key"; }; then
@@ -3064,13 +3201,15 @@ https_activar() (   # modo · bench · sitio · usuario · [correo] · [forzar]
       fi
       mkdir -p "${HTTPS_DIR}/${st}" && chmod 700 "$HTTPS_DIR" "${HTTPS_DIR}/${st}"
       : > "$marca_dns"; marca_nueva=1
-      _h_act "Nginx enruta por nombre (dns_multitenant): se entra por https://${st}, no por la IP."
+      _h_act "Nginx enruta por nombre (dns_multitenant)."
     fi
     _https_socketio_directo "$bd"
+    _https_ips_aplicar "$cfg" "$crt_ant" "$crt" "$key"   # [I1]
   else
     _https_json_editar "$cfg" del ssl_certificate
     _https_json_editar "$cfg" del ssl_certificate_key
     [[ "$hn" == "https://${st}" ]] && _https_json_editar "$cfg" del host_name
+    _https_ips_aplicar "$cfg" "$crt_ant"   # [I1]
     # dns_multitenant vuelve a como estaba, sólo si lo activó este script.
     if [[ -f "$marca_dns" ]]; then
       if su - "$ud" -c "cd $(sh_quote "$bd") && bench config dns_multitenant off"; then
@@ -3116,6 +3255,15 @@ https_activar() (   # modo · bench · sitio · usuario · [correo] · [forzar]
     else
       _h_wrn "http://${st}/ devolvió ${cod_h} en vez de 301."
     fi
+    while read -r ip; do   # [I2]
+      [[ -n "$ip" ]] || continue
+      cod_s="$(https_codigo_ip "$ip")"
+      if [[ "$cod_s" =~ ^(200|302|303)$ ]]; then
+        _h_ok "https://${ip}/ responde (${cod_s})."
+      else
+        _h_wrn "https://${ip}/ devolvió ${cod_s}: por la IP no se llega al sitio."
+      fi
+    done < <(https_ips_servidor)
   elif [[ "$cod_h" =~ ^(200|302|303)$ ]]; then
     _h_ok "http://${st}/ responde (${cod_h})."
   else
