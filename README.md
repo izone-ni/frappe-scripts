@@ -182,9 +182,13 @@ El sitio puede servirse por HTTPS con uno de dos certificados:
 | **Requisitos** | El DNS del sitio apunta a la IP pública del servidor, y los puertos 80 y 443 llegan desde internet | Ninguno |
 | **Duración** | 90 días; se renueva solo | 825 días; se regenera desde el menú |
 
-Con cualquiera de los dos, `http://` redirige a `https://`, y al sitio se entra
-por su nombre (`https://<nombre-del-sitio>/`), no por la IP del servidor: el
+Con cualquiera de los dos, `http://` redirige a `https://`. Al sitio se entra
+por su nombre (`https://<nombre-del-sitio>/`) o por la IP del servidor
+(`https://<ip-del-servidor>/`). Por la IP el navegador avisa siempre, porque el
 certificado es para el nombre.
+
+Si activaste HTTPS con la v16.0.15 y por la IP ves `Not Found: <ip> does not
+exist`, actualiza el script y vuelve a aplicar el mismo HTTPS con `--https`.
 
 ### Al instalar
 
